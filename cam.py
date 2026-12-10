@@ -87,6 +87,8 @@ cam.py - ZV-E10 调试工具集
 """
 import hashlib
 import os
+import posixpath
+import shlex
 import struct
 import sys
 import time
@@ -271,19 +273,75 @@ def _is_jiritsu_path(path):
     return path == '/tmp/jiritsu' or path.startswith('/tmp/jiritsu/')
 
 
+def _jiritsu_read_raw(path):
+    """Jiritsu GET_FILE(17)：路径须在已挂载的暂存分区内。"""
+    j = C()
+    j.select(path)
+    return j.read_file(path)
+
+
+def _jiritsu_write_raw(path, data):
+    """Jiritsu SET_FILE(16)：路径须在已挂载的暂存分区内。"""
+    j = C()
+    j.select(path)
+    st, _ = j.jiritsu(16, b'\0\xff\0' + data)
+    return st
+
+
 def read(path):
+    """读远程文件。
+
+    2.03 固件对 FileControl(0xff01) 一律应答 128，凡走该通道的读取都会失败。
+    因此任意路径统一走 Jiritsu，不再分叉：
+
+    - 暂存分区内：直接 GET_FILE(17)
+    - 其他路径：机端 `cp` 到暂存区 → GET_FILE 读回 → 删除暂存
+
+    返回码折算为 1=成功，与原 0xff01 调用方语义一致。
+    """
     if _is_jiritsu_path(path):
-        st, data = C().read_file(path)
+        st, data = _jiritsu_read_raw(path)
         return (1 if st == 0 else st), data
-    resp, data = C().file_read(path)
-    return resp, data
+
+    stage = f'{REMOTE_DIR}/_zvp_pull_{os.getpid()}_{posixpath.basename(path)}'
+    code, _ = sh(f'cp {shlex.quote(path)} {shlex.quote(stage)} && sync')
+    if code != 0:
+        return 128, b''
+    try:
+        st, data = _jiritsu_read_raw(stage)
+        return (1 if st == 0 else st), data
+    finally:
+        try:
+            C().delete_file(stage)
+        except Exception:
+            pass
 
 
 def write(path, data):
+    """写远程文件。同上：任意路径统一走 Jiritsu SET_FILE(16)。
+
+    暂存分区内直接写；其他路径先写暂存区，再由机端 `cp` + `mv` 原子覆盖，
+    既绕开 0xff01，也避免直接覆写正在被映射的文件。
+    """
     if _is_jiritsu_path(path):
-        st, out = C().write_file(path, data)
-        return (1 if st == 0 else st), out
-    return C().file_write(path, data)
+        st = _jiritsu_write_raw(path, data)
+        return (1 if st == 0 else st), b''
+
+    base = posixpath.basename(path)
+    parent = posixpath.dirname(path) or '/'
+    stage = f'{REMOTE_DIR}/_zvp_stage_{os.getpid()}_{base}'
+    st = _jiritsu_write_raw(stage, data)
+    if st != 0:
+        return st, b''
+    code, _ = sh(
+        f'mkdir -p {shlex.quote(parent)} && '
+        f'cp {shlex.quote(stage)} {shlex.quote(path)}.zvp_tmp && '
+        f'mv {shlex.quote(path)}.zvp_tmp {shlex.quote(path)} && '
+        f'rm -f {shlex.quote(stage)} && sync'
+    )
+    if code != 0:
+        return 128, b''
+    return 1, b''
 
 
 def read_or_die(path):
