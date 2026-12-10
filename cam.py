@@ -188,19 +188,26 @@ def _release():
 
 
 def _probe_jiritsu_rw(j):
-    """在缺少 tmmc.jit 的固件上用写读删探针验证 /tmp/jiritsu 已可读写。"""
+    """在缺少 tmmc.jit 的固件上用"写—读回—删"往返验证 /tmp/jiritsu 可读写。
+
+    只判写入成功不够：写入返回 0 但回读长度/内容不符时，后续 staging 仍会失败。
+    """
     probe_path = '/tmp/jiritsu/.mnt_probe'
+    tag = b'ZVPM'
     try:
-        st_w, _ = j.write_file(probe_path, b'ok')
-        if st_w == 0:
-            try:
-                j.delete_file(probe_path)
-            except Exception:
-                pass
-            return True
+        if j.write_file(probe_path, tag)[0] != 0:
+            return False
+        st, d = j.read_file(probe_path)
+        try:
+            j.delete_file(probe_path)
+        except Exception:
+            pass
+        return isinstance(st, int) and st == 0 and d[:len(tag)] == tag
     except Exception:
-        pass
-    return False
+        return False
+
+
+_MOUNT_OK = None
 
 
 def ensure_mount():
@@ -209,23 +216,34 @@ def ensure_mount():
     删除 libJit.so 会触发 Jiritsu 的崩溃恢复，导致它把分区卸掉。
     此时路径读取返回非 0，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
     2.03 固件禁用了 0xff01，探测必须走 Jiritsu 0x40 read_file/write_file。
+
+    结果按进程缓存：一条命令里多个调用点只探测一次，失败也只警告一次。
     """
+    global _MOUNT_OK
+    if _MOUNT_OK is not None:
+        return _MOUNT_OK
+
     j = C()
     st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
     if st == 0:
+        _MOUNT_OK = True
         return True
     if st == 0x10000006 and _probe_jiritsu_rw(j):
+        _MOUNT_OK = True
         return True
     st_m, _ = j.jiritsu(0x4002)
     time.sleep(0.6)
     st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
     if st == 0:
         print('（已自动重新挂载 /tmp/jiritsu）')
+        _MOUNT_OK = True
         return True
     if _probe_jiritsu_rw(j):
+        _MOUNT_OK = True
         return True
     print(f'警告: /tmp/jiritsu 未挂载，MOUNT 返回 '
           f'{("0x%08x" % st_m) if isinstance(st_m, int) else st_m}')
+    _MOUNT_OK = False
     return False
 
 
